@@ -1,0 +1,18 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "DayBetter strip",
+        "description": "Pick a nearby P06C strip. Close the DayBetter phone app first; the strip allows one connection.",
+        "data": { "address": "Device" }
+      },
+      "bluetooth_confirm": {
+        "description": "Add {name}?"
+      }
+    },
+    "abort": {
+      "no_devices_found": "No P06C strips in Bluetooth range.",
+      "already_configured": "Strip already configured."
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "domain": "daybetter_ble",
+  "name": "DayBetter BLE Lights",
+  "bluetooth": [
+    {
+      "local_name": "P06C_*",
+      "connectable": true
+    }
+  ],
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": [
+    "bluetooth_adapters"
+  ],
+  "documentation": "https://github.com/DTTerastar/daybetter_ble",
+  "iot_class": "assumed_state",
+  "requirements": [],
+  "version": "0.1.0",
+  "issue_tracker": "https://github.com/DTTerastar/daybetter_ble/issues"
+}
