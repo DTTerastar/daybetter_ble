@@ -9,6 +9,7 @@ import asyncio
 import logging
 from typing import Any
 
+from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 from homeassistant.components import bluetooth
 from homeassistant.components.light import (
@@ -34,6 +35,8 @@ from . import DOMAIN, protocol
 _LOGGER = logging.getLogger(__name__)
 FRAME_GAP = 0.08  # s between different commands (power/mode/color/brightness)
 FADE_MIN_STEP = 1.0  # s; at most one brightness write per second during a fade
+READY_TIMEOUT = 2.0  # s; how long a fresh link may refuse writes
+READY_RETRY = 0.1  # s between tries while it does
 IDLE_DISCONNECT = 8  # s to keep the link open for follow-up commands (disconnect takes ~2.3s)
 
 
@@ -243,10 +246,24 @@ class DayBetterLight(LightEntity, RestoreEntity):
                 self._address,
                 disconnected_callback=lambda _c: setattr(self, "_client", None),
             )
+        # With cached services the connection is handed over ~0.1 s before BlueZ is
+        # ready to write ("Failed to initiate write"). Wait on the same link:
+        # reconnecting only starts the same race again.
+        ready_by = self.hass.loop.time() + READY_TIMEOUT
         for frame in frames:
-            await self._client.write_gatt_char(
-                protocol.WRITE_UUID, frame, response=False
-            )
+            while True:
+                client = self._client
+                if client is None:
+                    raise BleakError("link lost")
+                try:
+                    await client.write_gatt_char(
+                        protocol.WRITE_UUID, frame, response=False
+                    )
+                    break
+                except BleakError:
+                    if not client.is_connected or self.hass.loop.time() >= ready_by:
+                        raise
+                    await asyncio.sleep(READY_RETRY)
             await asyncio.sleep(FRAME_GAP)
 
     async def _drop_client(self) -> None:
