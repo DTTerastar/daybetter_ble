@@ -15,7 +15,7 @@ Close the phone app first: a strip accepts only one BLE connection at a time.
 HACS → custom repository → this repo (Integration), or copy `custom_components/daybetter_ble` into your config. Restart, then add from the discovered devices.
 
 ## Protocol notes
-- Service `0000e06c-…`, write `0000a06c-0000-1000-8000-00805f9b34fb` (write without response), notify `0000f06c-…`.
+- Service `0000e06c-…`, write `0000a06c-0000-1000-8000-00805f9b34fb` (write **with** response; the strip confirms each write), notify `0000f06c-…`.
 - Frame: `A0 | cmd | len(data)+3 | data… | CRC16-Modbus` (init `FFFF`, poly `A001`, low byte first).
 - `0x11` power (`01`/`00`), `0x12` light mode (`C8`), `0x04` color `r g b` + segments `1..20`, `0x03` brightness `percent` + segments `1..20`.
 - **Never send segment numbers above 20.** Segments 21–60 made test strips go erratic and stop advertising until power-cycled.
