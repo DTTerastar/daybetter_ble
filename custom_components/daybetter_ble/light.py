@@ -9,8 +9,14 @@ import asyncio
 import logging
 from typing import Any
 
+from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
-from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+from bleak_retry_connector import (
+    BleakClientWithServiceCache,
+    BleakNotFoundError,
+    BleakOutOfConnectionSlotsError,
+    establish_connection,
+)
 from homeassistant.components import bluetooth
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
@@ -23,7 +29,8 @@ from homeassistant.components.light import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS, CONF_NAME
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
@@ -38,6 +45,7 @@ FADE_MIN_STEP = 1.0  # s; at most one brightness write per second during a fade
 READY_TIMEOUT = 2.0  # s; how long a fresh link may refuse writes
 READY_RETRY = 0.1  # s between tries while it does
 WRITE_TIMEOUT = 3.0  # s to wait for the strip to confirm a write
+RETURN_RETRY = 10.0  # s between tries to reach a strip that is heard but won't connect
 IDLE_DISCONNECT = 8  # s to keep the link open for follow-up commands (disconnect takes ~2.3s)
 
 
@@ -84,6 +92,9 @@ class DayBetterLight(LightEntity, RestoreEntity):
         self._fade_task: asyncio.Task | None = None
         self._seq = 0
         self._sent: dict[str, Any] | None = None  # what the strip was last told
+        self._returning: asyncio.Task | None = None  # resending after an absence
+        self._retry_at = 0.0
+        self._resend = False  # the strip missed a command
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, self._address)},
             connections={("bluetooth", self._address)},
@@ -103,12 +114,60 @@ class DayBetterLight(LightEntity, RestoreEntity):
                 self._attr_color_mode = ColorMode.COLOR_TEMP
             if (bri := last.attributes.get(ATTR_BRIGHTNESS)) is not None:
                 self._attr_brightness = bri
+        self._attr_available = bluetooth.async_address_present(
+            self.hass, self._address, connectable=True
+        )
+        self.async_on_remove(
+            bluetooth.async_track_unavailable(
+                self.hass, self._on_silent, self._address, connectable=True
+            )
+        )
+        self.async_on_remove(
+            bluetooth.async_register_advertisement_callback(
+                self.hass, self._on_heard, self._address
+            )
+        )
+
+    @callback
+    def _on_silent(self, _info: bluetooth.BluetoothServiceInfoBleak) -> None:
+        # a connected strip does not advertise either
+        if self._client is None and not self._lock.locked():
+            self._lost(resend=False)
+
+    @callback
+    def _lost(self, *, resend: bool) -> None:
+        """Nobody knows what the strip shows: say so until it is reached again."""
+        self._sent = None
+        self._resend = self._resend or resend
+        self._retry_at = self.hass.loop.time() + RETURN_RETRY
+        self._attr_available = False
+        self.async_write_ha_state()
+
+    @callback
+    def _on_heard(self, _info: bluetooth.BluetoothServiceInfoBleak) -> None:
+        if self._attr_available or self._returning or self.hass.loop.time() < self._retry_at:
+            return
+        self._returning = self.hass.async_create_background_task(
+            self._return(), f"{DOMAIN} return {self._address}"
+        )
+
+    async def _return(self) -> None:
+        """Give a strip that was away the wanted settings, then show it as available."""
+        try:
+            # one left off stays as it is, unless it missed the command to go off
+            if self._attr_is_on or self._resend:
+                await self._apply(force=True)
+            else:
+                self._attr_available = True
+                self.async_write_ha_state()
+        except HomeAssistantError as err:
+            _LOGGER.debug("%s", err)
+        finally:
+            self._returning = None
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         self._cancel_fade()
-        old = (self._attr_is_on, self._attr_rgb_color, self._attr_brightness,
-               self._attr_color_mode, self._attr_color_temp_kelvin)
-        was_on = self._attr_is_on
+        was_on, was_bri = self._attr_is_on, self._attr_brightness
         rgb = kwargs.get(ATTR_RGB_COLOR, self._attr_rgb_color)
         if ATTR_COLOR_TEMP_KELVIN in kwargs:
             self._attr_color_mode = ColorMode.COLOR_TEMP
@@ -122,16 +181,20 @@ class DayBetterLight(LightEntity, RestoreEntity):
 
         seconds = kwargs.get(ATTR_TRANSITION) or 0
         # a fade starts from the current level, or from 1% when coming up from off
-        start = _pct(old[2]) if was_on and kwargs else 1
+        start = _pct(was_bri) if was_on and kwargs else 1
         ramp = seconds > 0 and start != target
         shown = start if ramp else target
 
-        # optimistic: flip state now, revert if the write fails
+        # optimistic: flip state now; a failed write makes the light unavailable
         self._attr_is_on, self._attr_rgb_color = True, rgb
         self._attr_brightness = max(1, round(shown * 255 / 100)) if ramp else bri
         self.async_write_ha_state()
         # plain "turn on" (no args) always resends everything: state is only assumed
-        await self._apply(force=not kwargs, old=old)
+        try:
+            await self._apply(force=not kwargs)
+        except BaseException:
+            self._attr_brightness = bri  # what to send when the strip is back
+            raise
         if ramp:
             self._fade_task = self.hass.async_create_task(
                 self._fade(start, target, seconds, then_off=False, restore=bri)
@@ -149,11 +212,9 @@ class DayBetterLight(LightEntity, RestoreEntity):
                 )
             )
             return
-        old = (self._attr_is_on, self._attr_rgb_color, self._attr_brightness,
-               self._attr_color_mode, self._attr_color_temp_kelvin)
         self._attr_is_on = False
         self.async_write_ha_state()
-        await self._apply(force=True, old=old)
+        await self._apply(force=True)
 
     def _cancel_fade(self) -> None:
         if self._fade_task:
@@ -182,12 +243,17 @@ class DayBetterLight(LightEntity, RestoreEntity):
             raise
         except Exception as err:  # noqa: BLE001 - a fade is best effort
             _LOGGER.warning("%s fade stopped: %s", self._address, err)
+            self._attr_is_on = not then_off
+            self._attr_brightness = restore
+            self._lost(resend=True)
 
     async def async_will_remove_from_hass(self) -> None:
         self._cancel_fade()
+        if self._returning:
+            self._returning.cancel()
         await self._disconnect()
 
-    async def _apply(self, *, force: bool, old: tuple) -> None:
+    async def _apply(self, *, force: bool) -> None:
         """Latest wins: write what the strip hasn't been told yet, from the *current* wanted state.
 
         A command that is superseded while waiting for the link is skipped; the newer
@@ -214,13 +280,17 @@ class DayBetterLight(LightEntity, RestoreEntity):
                     frames += protocol.brightness(pct)
             try:
                 await self._send_locked(frames)
-            except Exception as err:
-                _LOGGER.warning("%s write failed, reverting: %s", self._address, err)
-                (self._attr_is_on, self._attr_rgb_color, self._attr_brightness,
-                 self._attr_color_mode, self._attr_color_temp_kelvin) = old
-                self.async_write_ha_state()
+            except asyncio.CancelledError:  # the caller stopped waiting
+                self._lost(resend=True)
                 raise
+            except Exception as err:
+                self._lost(resend=True)
+                raise HomeAssistantError(f"{self._address} not reached: {err!r}") from err
             self._sent = {"on": on, "rgb": rgb, "pct": pct}
+            self._resend = False
+            if not self._attr_available:
+                self._attr_available = True
+                self.async_write_ha_state()
 
     async def _send(self, frames: list[bytes]) -> None:
         async with self._lock:
@@ -237,25 +307,31 @@ class DayBetterLight(LightEntity, RestoreEntity):
             except Exception as err:  # stale link: the strip drops it on its own
                 _LOGGER.debug("%s write failed (%s), attempt %d", self._address, err, attempt)
                 await self._drop_client()
-                if attempt == 2:
+                if attempt == 2 or isinstance(
+                    err, (BleakNotFoundError, BleakOutOfConnectionSlotsError)
+                ):
                     raise
         # ponytail: fixed idle hold; the phone app can't connect for ~8s after a command
         self._idle_cancel = async_call_later(
             self.hass, IDLE_DISCONNECT, self._idle_disconnect
         )
 
+    def _ble_device(self) -> BLEDevice | None:
+        return bluetooth.async_ble_device_from_address(
+            self.hass, self._address, connectable=True
+        )
+
     async def _write(self, frames: list[bytes]) -> None:
         if self._client is None or not self._client.is_connected:
-            device = bluetooth.async_ble_device_from_address(
-                self.hass, self._address, connectable=True
-            )
+            device = self._ble_device()
             if device is None:
-                raise RuntimeError(f"{self._address} not in Bluetooth range")
+                raise BleakNotFoundError(f"{self._address} not in Bluetooth range")
             self._client = await establish_connection(
                 BleakClientWithServiceCache,
                 device,
                 self._address,
                 disconnected_callback=lambda _c: setattr(self, "_client", None),
+                ble_device_callback=lambda: self._ble_device() or device,
             )
         # With cached services the connection is handed over ~0.1 s before BlueZ is
         # ready to write ("Failed to initiate write"). Wait on the same link:
