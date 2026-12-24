@@ -6,6 +6,7 @@ disconnect right after: the DayBetter phone app keeps working.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import logging
 from typing import Any
 
@@ -38,6 +39,7 @@ FADE_MIN_STEP = 1.0  # s; at most one brightness write per second during a fade
 READY_TIMEOUT = 2.0  # s; how long a fresh link may refuse writes
 READY_RETRY = 0.1  # s between tries while it does
 WRITE_TIMEOUT = 3.0  # s to wait for the strip to confirm a write
+REPLY_TIMEOUT = 2.0  # s to wait for an answer to a question; asked twice
 IDLE_DISCONNECT = 8  # s to keep the link open for follow-up commands (disconnect takes ~2.3s)
 
 
@@ -63,7 +65,10 @@ async def async_setup_entry(
 class DayBetterLight(LightEntity, RestoreEntity):
     _attr_has_entity_name = True
     _attr_name = None
-    _attr_assumed_state = True  # writes are confirmed, but no state report is decoded yet
+    # settings are read after a command or on homeassistant.update_entity, never polled
+    # (that would keep the phone app out), so they can still be out of date
+    _attr_assumed_state = True
+    _attr_should_poll = False
     _attr_color_mode = ColorMode.RGB
     _attr_supported_color_modes = {ColorMode.RGB, ColorMode.COLOR_TEMP}
     _attr_supported_features = LightEntityFeature.TRANSITION
@@ -84,6 +89,9 @@ class DayBetterLight(LightEntity, RestoreEntity):
         self._fade_task: asyncio.Task | None = None
         self._seq = 0
         self._sent: dict[str, Any] | None = None  # what the strip was last told
+        self._replies: asyncio.Queue[tuple[int, bytes]] | None = None  # set once subscribed
+        self._greeted = False  # handshake done on this link
+        self._silent = False  # strip did not report its state: stop asking after commands
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, self._address)},
             connections={("bluetooth", self._address)},
@@ -221,15 +229,101 @@ class DayBetterLight(LightEntity, RestoreEntity):
                 self.async_write_ha_state()
                 raise
             self._sent = {"on": on, "rgb": rgb, "pct": pct}
+        if not self._silent:
+            self.hass.async_create_task(self._verify(mine))
+
+    async def _verify(self, seq: int) -> None:
+        """Show what the strip really does after a command. Never fails the command."""
+        async with self._lock:
+            if seq != self._seq or self._client is None:
+                return
+            try:
+                await self._read_state()
+            except Exception as err:  # noqa: BLE001 - reading back is best effort
+                _LOGGER.debug("%s state read failed: %r", self._address, err)
+
+    async def async_update(self) -> None:
+        """Read the settings from the strip (homeassistant.update_entity)."""
+        async with self._lock:
+            self._cancel_idle()
+            try:
+                await self._connect()
+                await self._read_state()
+            finally:
+                self._hold()
+
+    async def _read_state(self) -> None:
+        """Ask for the settings and show them. Needs the lock and a connection."""
+        seq = self._seq
+        state = None
+        if self._greeted or await self._greet():
+            data = await self._ask(protocol.query_state(), protocol.CMD_STATE)
+            state = protocol.decode_state(data or b"")
+        _LOGGER.debug("%s reports %s", self._address, state)
+        self._silent = state is None
+        if state is None or seq != self._seq:  # silent, or a newer command is waiting
+            return
+        self._attr_is_on = state.on
+        if not state.on or not state.light_mode:
+            # keep the last color for the next turn-on, which then resends everything
+            self._sent = None
+        else:
+            if state.rgb != self._attr_rgb_color:
+                self._attr_rgb_color = state.rgb
+                self._attr_color_mode = ColorMode.RGB
+                self._attr_color_temp_kelvin = None
+            if state.pct != _pct(self._attr_brightness):
+                self._attr_brightness = max(1, round(state.pct * 255 / 100))
+            self._sent = {"on": True, "rgb": state.rgb, "pct": state.pct}
+        self.async_write_ha_state()
+
+    async def _greet(self) -> bool:
+        """Subscribe and do the app's handshake; without it the strip reports nothing."""
+        if self._replies is None:
+            replies: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue()
+
+            def on_notify(_char: Any, frame: bytearray) -> None:
+                _LOGGER.debug("%s sent %s", self._address, frame.hex())
+                if reply := protocol.parse(bytes(frame)):
+                    replies.put_nowait(reply)
+
+            # AcquireNotify (default in bleak 3.0.0/3.0.1) fails with some devices
+            await self._when_ready(
+                lambda client: client.start_notify(
+                    protocol.NOTIFY_UUID, on_notify, bluez={"use_start_notify": True}
+                )
+            )
+            self._replies = replies
+        challenge = await self._ask(protocol.hello(), protocol.CMD_HELLO)
+        if challenge and len(challenge) >= 7:
+            answer = await self._ask(
+                protocol.hello_answer(challenge), protocol.CMD_HELLO_ANSWER
+            )
+            self._greeted = bool(answer and len(answer) >= 6 and answer[5] == 0)
+        return self._greeted
+
+    async def _ask(self, frame: bytes, cmd: int) -> bytes | None:
+        """Send a question; return the data of its answer, or None if none came."""
+        while not self._replies.empty():  # late answers to earlier questions
+            self._replies.get_nowait()
+        for _ in range(2):
+            await self._write_frame(frame)
+            try:
+                async with asyncio.timeout(REPLY_TIMEOUT):
+                    while True:
+                        got, data = await self._replies.get()
+                        if got == cmd:
+                            return data
+            except TimeoutError:
+                pass
+        return None
 
     async def _send(self, frames: list[bytes]) -> None:
         async with self._lock:
             await self._send_locked(frames)
 
     async def _send_locked(self, frames: list[bytes]) -> None:
-        if self._idle_cancel:
-            self._idle_cancel()
-            self._idle_cancel = None
+        self._cancel_idle()
         for attempt in (1, 2):
             try:
                 await self._write(frames)
@@ -239,45 +333,66 @@ class DayBetterLight(LightEntity, RestoreEntity):
                 await self._drop_client()
                 if attempt == 2:
                     raise
+        self._hold()
+
+    def _cancel_idle(self) -> None:
+        if self._idle_cancel:
+            self._idle_cancel()
+            self._idle_cancel = None
+
+    def _hold(self) -> None:
         # ponytail: fixed idle hold; the phone app can't connect for ~8s after a command
         self._idle_cancel = async_call_later(
             self.hass, IDLE_DISCONNECT, self._idle_disconnect
         )
 
-    async def _write(self, frames: list[bytes]) -> None:
+    async def _connect(self) -> None:
         if self._client is None or not self._client.is_connected:
             device = bluetooth.async_ble_device_from_address(
                 self.hass, self._address, connectable=True
             )
             if device is None:
                 raise RuntimeError(f"{self._address} not in Bluetooth range")
+            # a new link needs a new subscription and handshake
+            self._replies, self._greeted = None, False
             self._client = await establish_connection(
                 BleakClientWithServiceCache,
                 device,
                 self._address,
                 disconnected_callback=lambda _c: setattr(self, "_client", None),
             )
+
+    async def _write(self, frames: list[bytes]) -> None:
+        await self._connect()
+        for frame in frames:
+            await self._write_frame(frame)
+            await asyncio.sleep(FRAME_GAP)
+
+    async def _write_frame(self, frame: bytes) -> None:
+        await self._when_ready(
+            lambda client: client.write_gatt_char(protocol.WRITE_UUID, frame, response=True)
+        )
+
+    async def _when_ready(
+        self, call: Callable[[BleakClientWithServiceCache], Awaitable[None]]
+    ) -> None:
         # With cached services the connection is handed over ~0.1 s before BlueZ is
         # ready to write ("Failed to initiate write"). Wait on the same link:
         # reconnecting only starts the same race again.
         ready_by = self.hass.loop.time() + READY_TIMEOUT
-        for frame in frames:
-            while True:
-                client = self._client
-                if client is None:
-                    raise BleakError("link lost")
-                try:
-                    # an unanswered write would otherwise block ~30 s; _send_locked reconnects
-                    async with asyncio.timeout(WRITE_TIMEOUT):
-                        await client.write_gatt_char(
-                            protocol.WRITE_UUID, frame, response=True
-                        )
-                    break
-                except BleakError:
-                    if not client.is_connected or self.hass.loop.time() >= ready_by:
-                        raise
-                    await asyncio.sleep(READY_RETRY)
-            await asyncio.sleep(FRAME_GAP)
+        while True:
+            client = self._client
+            if client is None:
+                raise BleakError("link lost")
+            try:
+                # an unanswered call would otherwise block ~30 s; _send_locked reconnects
+                async with asyncio.timeout(WRITE_TIMEOUT):
+                    await call(client)
+                return
+            except BleakError:
+                if not client.is_connected or self.hass.loop.time() >= ready_by:
+                    raise
+                await asyncio.sleep(READY_RETRY)
 
     async def _drop_client(self) -> None:
         client, self._client = self._client, None
