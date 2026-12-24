@@ -37,6 +37,7 @@ FRAME_GAP = 0.08  # s between different commands (power/mode/color/brightness)
 FADE_MIN_STEP = 1.0  # s; at most one brightness write per second during a fade
 READY_TIMEOUT = 2.0  # s; how long a fresh link may refuse writes
 READY_RETRY = 0.1  # s between tries while it does
+WRITE_TIMEOUT = 3.0  # s to wait for the strip to confirm a write
 IDLE_DISCONNECT = 8  # s to keep the link open for follow-up commands (disconnect takes ~2.3s)
 
 
@@ -266,9 +267,11 @@ class DayBetterLight(LightEntity, RestoreEntity):
                 if client is None:
                     raise BleakError("link lost")
                 try:
-                    await client.write_gatt_char(
-                        protocol.WRITE_UUID, frame, response=True
-                    )
+                    # an unanswered write would otherwise block ~30 s; _send_locked reconnects
+                    async with asyncio.timeout(WRITE_TIMEOUT):
+                        await client.write_gatt_char(
+                            protocol.WRITE_UUID, frame, response=True
+                        )
                     break
                 except BleakError:
                     if not client.is_connected or self.hass.loop.time() >= ready_by:
