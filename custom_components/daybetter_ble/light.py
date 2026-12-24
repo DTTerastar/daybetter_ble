@@ -37,7 +37,17 @@ FRAME_GAP = 0.08  # s between different commands (power/mode/color/brightness)
 FADE_MIN_STEP = 1.0  # s; at most one brightness write per second during a fade
 READY_TIMEOUT = 2.0  # s; how long a fresh link may refuse writes
 READY_RETRY = 0.1  # s between tries while it does
+WRITE_TIMEOUT = 3.0  # s to wait for the strip to confirm a write
 IDLE_DISCONNECT = 8  # s to keep the link open for follow-up commands (disconnect takes ~2.3s)
+
+
+def _kelvin_rgb(kelvin: int) -> tuple[int, int, int]:
+    """Kelvin -> LED drive levels.
+
+    Home Assistant returns gamma-encoded screen values, but the strip drives its
+    LEDs linearly: sent as they are, 2700 K (255, 167, 87) looks cool white.
+    """
+    return tuple(round(255 * (c / 255) ** 2.2) for c in color_temperature_to_rgb(kelvin))
 
 
 def _pct(brightness: int) -> int:
@@ -53,7 +63,7 @@ async def async_setup_entry(
 class DayBetterLight(LightEntity, RestoreEntity):
     _attr_has_entity_name = True
     _attr_name = None
-    _attr_assumed_state = True  # strip never reports state back
+    _attr_assumed_state = True  # writes are confirmed, but no state report is decoded yet
     _attr_color_mode = ColorMode.RGB
     _attr_supported_color_modes = {ColorMode.RGB, ColorMode.COLOR_TEMP}
     _attr_supported_features = LightEntityFeature.TRANSITION
@@ -89,6 +99,7 @@ class DayBetterLight(LightEntity, RestoreEntity):
                 self._attr_rgb_color = tuple(rgb)
             if kelvin := last.attributes.get(ATTR_COLOR_TEMP_KELVIN):
                 self._attr_color_temp_kelvin = kelvin
+                self._attr_rgb_color = _kelvin_rgb(kelvin)
                 self._attr_color_mode = ColorMode.COLOR_TEMP
             if (bri := last.attributes.get(ATTR_BRIGHTNESS)) is not None:
                 self._attr_brightness = bri
@@ -102,7 +113,7 @@ class DayBetterLight(LightEntity, RestoreEntity):
         if ATTR_COLOR_TEMP_KELVIN in kwargs:
             self._attr_color_mode = ColorMode.COLOR_TEMP
             self._attr_color_temp_kelvin = kwargs[ATTR_COLOR_TEMP_KELVIN]
-            rgb = tuple(round(c) for c in color_temperature_to_rgb(self._attr_color_temp_kelvin))
+            rgb = _kelvin_rgb(self._attr_color_temp_kelvin)
         elif ATTR_RGB_COLOR in kwargs:
             self._attr_color_mode = ColorMode.RGB
             self._attr_color_temp_kelvin = None
@@ -256,9 +267,11 @@ class DayBetterLight(LightEntity, RestoreEntity):
                 if client is None:
                     raise BleakError("link lost")
                 try:
-                    await client.write_gatt_char(
-                        protocol.WRITE_UUID, frame, response=False
-                    )
+                    # an unanswered write would otherwise block ~30 s; _send_locked reconnects
+                    async with asyncio.timeout(WRITE_TIMEOUT):
+                        await client.write_gatt_char(
+                            protocol.WRITE_UUID, frame, response=True
+                        )
                     break
                 except BleakError:
                     if not client.is_connected or self.hass.loop.time() >= ready_by:
