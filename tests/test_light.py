@@ -48,7 +48,10 @@ class LightTest(unittest.IsolatedAsyncioTestCase):
         self.light = light.DayBetterLight(SimpleNamespace(data={"address": "AA", "name": "x"}))
         self.light.hass = Mock(loop=asyncio.get_running_loop())
         self.light.hass.async_create_task = asyncio.create_task
-        self.light.hass.async_create_background_task = lambda coro, _name: asyncio.create_task(coro)
+        # like Home Assistant: a task runs at once, up to its first real wait
+        self.light.hass.async_create_background_task = lambda coro, _name: asyncio.Task(
+            coro, eager_start=True
+        )
         self.light.async_write_ha_state = Mock()
         self.light._attr_available = True
         self.strip = self.light._strip
@@ -69,6 +72,15 @@ class LightTest(unittest.IsolatedAsyncioTestCase):
         await self.heard_again()
         self.assertTrue(self.light.available)
         self.assertEqual(self.strip.sent, [(Settings(True, (1, 2, 3), 50), True)])
+
+    async def test_keeps_trying_when_a_try_fails_at_once(self):
+        self.light._attr_is_on = self.strip.gone = True
+        self.light._on_silent(None)
+        await asyncio.sleep(0.03)
+        self.light._on_heard(None)
+        self.assertFalse(self.light.available)
+        await self.heard_again()
+        self.assertTrue(self.light.available)
 
     async def test_missed_off_is_sent_on_return(self):
         self.light._attr_is_on = self.strip.gone = True

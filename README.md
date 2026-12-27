@@ -8,7 +8,7 @@ These are **not** ELK-BLEDOM clones; they use a different framed protocol, decod
 - `transition` fades, including long ones (minutes)
 - Auto-discovery via Bluetooth; one config entry per strip
 - Idle-hold connection, latest-command-wins, retry on stale link
-- Reads the strip's real settings after a command or on `homeassistant.update_entity`; a strip that doesn't answer keeps its assumed state
+- Reads the strip's real settings after a command or on `homeassistant.update_entity`; a strip that doesn't answer keeps its assumed state. Whether it answers can depend on the Bluetooth radio: the test strips answer an ESPHome Bluetooth proxy and a Mac, but not one Linux machine's USB adapter (Atheros `0cf3:311e`), which can still control them
 - A strip that can't be reached shows as unavailable and gets the wanted settings when it is back
 
 Close the phone app first: a strip accepts only one BLE connection at a time.

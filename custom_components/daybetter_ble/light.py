@@ -133,7 +133,9 @@ class DayBetterLight(LightEntity, RestoreEntity):
 
     @callback
     def _on_heard(self, _info: bluetooth.BluetoothServiceInfoBleak) -> None:
-        if self._attr_available or self._returning or self.hass.loop.time() < self._retry_at:
+        if self._attr_available or self.hass.loop.time() < self._retry_at:
+            return
+        if self._returning and not self._returning.done():
             return
         self._returning = self.hass.async_create_background_task(
             self._return(), f"{DOMAIN} return {self._address}"
@@ -150,8 +152,6 @@ class DayBetterLight(LightEntity, RestoreEntity):
                 self.async_write_ha_state()
         except HomeAssistantError as err:
             _LOGGER.debug("%s", err)
-        finally:
-            self._returning = None
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         self._cancel_fade()
