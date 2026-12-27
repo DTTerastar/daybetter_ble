@@ -25,7 +25,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 from homeassistant.util.color import color_temperature_to_rgb
 
 from . import DOMAIN
@@ -92,8 +92,30 @@ class DayBetterLight(LightEntity, RestoreEntity):
             model="P06C",
         )
 
+    @property
+    def extra_restore_state_data(self) -> RestoredExtraData:
+        """What to restore: the state itself holds nothing while unavailable."""
+        return RestoredExtraData(
+            {
+                "on": self._attr_is_on,
+                "rgb": self._attr_rgb_color,
+                "kelvin": self._attr_color_temp_kelvin,
+                "brightness": self._attr_brightness,
+                "resend": self._resend,
+            }
+        )
+
     async def async_added_to_hass(self) -> None:
-        if (last := await self.async_get_last_state()) is not None:
+        if (extra := await self.async_get_last_extra_data()) is not None:
+            saved = extra.as_dict()
+            self._attr_is_on = saved["on"]
+            self._attr_rgb_color = tuple(saved["rgb"])
+            self._attr_brightness = saved["brightness"]
+            if saved["kelvin"]:
+                self._attr_color_temp_kelvin = saved["kelvin"]
+                self._attr_color_mode = ColorMode.COLOR_TEMP
+            self._resend = saved["resend"]
+        elif (last := await self.async_get_last_state()) is not None:  # saved by 0.1.x
             self._attr_is_on = last.state == "on"
             if rgb := last.attributes.get(ATTR_RGB_COLOR):
                 self._attr_rgb_color = tuple(rgb)
@@ -105,7 +127,7 @@ class DayBetterLight(LightEntity, RestoreEntity):
                 self._attr_brightness = bri
         self._attr_available = bluetooth.async_address_present(
             self.hass, self._address, connectable=True
-        )
+        ) and not self._resend  # one that missed a command gets it when heard
         self.async_on_remove(
             bluetooth.async_track_unavailable(
                 self.hass, self._on_silent, self._address, connectable=True

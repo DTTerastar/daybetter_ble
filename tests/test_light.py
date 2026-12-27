@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 try:
     import homeassistant  # noqa: F401
@@ -108,6 +108,24 @@ class LightTest(unittest.IsolatedAsyncioTestCase):
         self.light._on_silent(None)
         await self.heard_again()
         self.assertEqual(len(self.strip.sent), 1)
+
+    async def test_restart_while_unavailable_keeps_the_settings(self):
+        self.strip.gone = True
+        with self.assertRaises(HomeAssistantError):
+            await self.light.async_turn_on(color_temp_kelvin=5000, brightness=191)
+        saved = self.light.extra_restore_state_data
+        new = light.DayBetterLight(SimpleNamespace(data={"address": "AA", "name": "x"}))
+        new.hass, new.async_write_ha_state = self.light.hass, Mock()
+        new.async_get_last_extra_data = AsyncMock(return_value=saved)
+        with patch.object(light, "bluetooth") as ble:
+            ble.async_address_present.return_value = True
+            await new.async_added_to_hass()
+        self.assertFalse(new.available)
+        new._on_heard(None)
+        await asyncio.sleep(0.01)
+        self.assertTrue(new.available)
+        self.assertEqual((new.is_on, new.brightness, new.color_temp_kelvin), (True, 191, 5000))
+        self.assertEqual(new._strip.sent, [(Settings(True, light._kelvin_rgb(5000), 75), True)])
 
     async def test_connected_strip_is_not_absent(self):
         self.strip.busy = True
